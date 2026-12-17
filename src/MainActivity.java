@@ -145,13 +145,10 @@ public final class MainActivity extends Activity {
     private volatile int workerPid = -1;
     private volatile boolean streamingEnabled = true;
     private volatile int bufferSeconds = 5;
+    private volatile boolean generationDone;
     private Button speak, stop, importModel, importVoice, reflectSettings, saveAudio;
     private TextView status, timing, memoryLabel;
     private AudioTrack track;
-    // Bounded so a fast generation cannot pile a whole long text of PCM
-    // into memory; streamChunk blocks when playback falls behind.
-    private final java.util.concurrent.BlockingQueue<byte[]> playQueue =
-            new java.util.concurrent.ArrayBlockingQueue<>(8);
     private volatile boolean playStopped;
 
     @Override public void onCreate(Bundle state) {
@@ -1687,8 +1684,8 @@ public final class MainActivity extends Activity {
         playStopped = false;
         generationCancelled = false;
         generating = true;
+        generationDone = false;
         final int genSeq = ++generationSeq;
-        playQueue.clear();
         stop.setEnabled(true);
         saveAudio.setEnabled(false);
         ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(input.getWindowToken(), 0);
@@ -1826,35 +1823,8 @@ public final class MainActivity extends Activity {
                 double duration = (double) samples / sampleRate;
                 String log = formatStages(stageTotals);
                 generating = false;
-                if (!streamingEnabled) {
-                    try (InputStream source = new BufferedInputStream(new FileInputStream(wav))) {
-                        long skipped = 0;
-                        while (skipped < 44) {
-                            long step = source.skip(44 - skipped);
-                            if (step <= 0) break;
-                            skipped += step;
-                        }
-                        byte[] buffer = new byte[sampleRate * 2];
-                        int filled = 0;
-                        for (int count; (count = source.read(
-                                buffer, filled, buffer.length - filled)) != -1;) {
-                            filled += count;
-                            int even = filled & ~1; // keep 16-bit samples aligned
-                            if (even == buffer.length || even > 0 && count == 0) {
-                                if (playStopped) break;
-                                streamChunkNow(java.util.Arrays.copyOf(buffer, even));
-                                System.arraycopy(buffer, even, buffer, 0, filled - even);
-                                filled -= even;
-                            }
-                        }
-                        if (filled >= 2 && !playStopped) {
-                            streamChunkNow(java.util.Arrays.copyOf(buffer, filled & ~1));
-                        }
-                    }
-                }
-                while (!playQueue.offer(new byte[0], 100,
-                        java.util.concurrent.TimeUnit.MILLISECONDS) && !playStopped) {
-                }
+                generationDone = true;
+                if (!streamingEnabled) streamChunkNow(new byte[0]);
                 runOnUiThread(() -> showTiming(seconds, duration, log));
             } catch (Exception error) {
                 reportError(error, genSeq);
@@ -1970,30 +1940,33 @@ public final class MainActivity extends Activity {
             track.setPlaybackRate(sampleRate);
             AudioTrack playing = track;
             Thread writer = new Thread(() -> {
-                try {
+                // Follow speech.wav as generation appends to it, so playback
+                // never backpressures the engine (which inflated its
+                // reported decode time) and PCM does not pile up in memory.
+                try (RandomAccessFile source = new RandomAccessFile(
+                        new File(getCacheDir(), "speech.wav"), "r")) {
                     long writtenFrames = 0;
                     java.util.List<byte[]> buffered = new java.util.ArrayList<>();
                     long bufferedFrames = 0;
                     boolean started = false;
-                    while (true) {
-                        byte[] data = playQueue.take();
-                        if (data.length == 0) {
-                            for (byte[] part : buffered) {
-                                if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-                                    playing.play();
-                                }
-                                writeFully(playing, part);
-                                writtenFrames += part.length / 2;
-                            }
-                            break;
+                    long position = 44;
+                    while (!playStopped) {
+                        long available = source.length() - position;
+                        if (available < 2) {
+                            if (generationDone) break;
+                            Thread.sleep(50);
+                            continue;
                         }
-                        if (playStopped) continue;
+                        int want = (int) Math.min(available & ~1L, sampleRate * 2L);
+                        byte[] data = new byte[want];
+                        source.seek(position);
+                        source.readFully(data);
+                        position += want;
                         if (!started) {
-                            // Pre-buffer so slow generation does not starve
-                            // playback in the middle of a long text.
                             buffered.add(data);
                             bufferedFrames += data.length / 2;
-                            if (bufferedFrames < sampleRate * (long) bufferSeconds) continue;
+                            if (bufferedFrames < sampleRate * (long) bufferSeconds
+                                    && !generationDone) continue;
                             started = true;
                             for (byte[] part : buffered) {
                                 if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
@@ -2008,8 +1981,16 @@ public final class MainActivity extends Activity {
                         writeFully(playing, data);
                         writtenFrames += data.length / 2;
                     }
+                    if (!playStopped && !started) {
+                        for (byte[] part : buffered) {
+                            if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                                playing.play();
+                            }
+                            writeFully(playing, part);
+                            writtenFrames += part.length / 2;
+                        }
+                    }
                     if (!playStopped) {
-                        // Wait until every written frame has actually played.
                         while (!playStopped
                                 && (playing.getPlaybackHeadPosition() & 0xffffffffL) < writtenFrames) {
                             Thread.sleep(50);
@@ -2031,12 +2012,6 @@ public final class MainActivity extends Activity {
                 status.setText("再生中");
                 stop.setEnabled(true);
             });
-        }
-        try {
-            while (!playQueue.offer(pcm, 100,
-                    java.util.concurrent.TimeUnit.MILLISECONDS) && !playStopped) {
-            }
-        } catch (InterruptedException ignored) {
         }
     }
 
@@ -2068,8 +2043,7 @@ public final class MainActivity extends Activity {
             try { track.pause(); track.flush(); } catch (Exception ignored) {}
             track.release();
             track = null;
-            playQueue.clear();
-        }
+            }
         stop.setEnabled(false);
     }
 
