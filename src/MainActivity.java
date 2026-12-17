@@ -919,10 +919,21 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("削除", (dialog, which) -> {
                     stopWorker();
                     boolean deleted = model().delete();
-                    updateModelStatus();
+                    new File(getFilesDir(), modelName() + ".part").delete();
                     if (!deleted) {
+                        updateModelStatus();
                         modelStatus.setText("モデルを削除できませんでした");
+                        return;
                     }
+                    // Switch to a remaining imported model if there is one.
+                    for (int i = 0; i < MODEL_FILES.length; i++) {
+                        if (new File(getFilesDir(), MODEL_FILES[i]).length()
+                                == MODEL_SIZES[i]) {
+                            selectModel(i);
+                            return;
+                        }
+                    }
+                    updateModelStatus();
                 })
                 .setNegativeButton("キャンセル", null)
                 .show();
@@ -1030,6 +1041,8 @@ public final class MainActivity extends Activity {
             hash.append(Character.forDigit(b & 0xf, 16));
         }
         if (size != MODEL_SIZES[index] || !MODEL_HASHES[index].contentEquals(hash)) {
+            // A full-size but wrong .part would otherwise fail forever.
+            temporary.delete();
             throw new IOException("指定の Irodori Q8_0 モデルではありません");
         }
         if (!temporary.renameTo(new File(getFilesDir(), MODEL_FILES[index])))
