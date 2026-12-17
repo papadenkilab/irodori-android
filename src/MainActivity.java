@@ -143,6 +143,8 @@ public final class MainActivity extends Activity {
     private volatile boolean generationCancelled;
     private volatile int generationSeq;
     private volatile int workerPid = -1;
+    private volatile boolean streamingEnabled = true;
+    private volatile int bufferSeconds = 5;
     private Button speak, stop, importModel, importVoice, reflectSettings, saveAudio;
     private TextView status, timing, memoryLabel;
     private AudioTrack track;
@@ -634,6 +636,30 @@ public final class MainActivity extends Activity {
             if (checked) requestNotificationPermission();
         });
         addTo(settingsPage, backgroundPlayback, 12);
+        Switch streaming = new Switch(this);
+        streaming.setText("生成しながら再生する（ストリーミング）");
+        streaming.setTextSize(15);
+        streaming.setTextColor(INK);
+        streaming.setChecked(prefs.getBoolean("streaming", true));
+        streaming.setOnCheckedChangeListener((view, checked) ->
+                prefs.edit().putBoolean("streaming", checked).apply());
+        addTo(settingsPage, streaming, 12);
+        TextView bufferLabel = label("", 15);
+        int buffer = prefs.getInt("buffer_seconds", 5);
+        bufferLabel.setText("再生開始までのバッファ: " + buffer + " 秒");
+        addTo(settingsPage, bufferLabel, 12);
+        SeekBar bufferBar = new SeekBar(this);
+        bufferBar.setMax(30);
+        bufferBar.setProgress(buffer);
+        bufferBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                bufferLabel.setText("再生開始までのバッファ: " + value + " 秒");
+                prefs.edit().putInt("buffer_seconds", value).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        addTo(settingsPage, bufferBar, 4);
     }
 
     private void toggleRecording() {
@@ -1669,6 +1695,8 @@ public final class MainActivity extends Activity {
         boolean pdd = modelIsPdd();
         String decoderKey = prefs.getString("decoder", "original");
         busy = true;
+        streamingEnabled = prefs.getBoolean("streaming", true);
+        bufferSeconds = streamingEnabled ? prefs.getInt("buffer_seconds", 5) : 0;
         startPlaybackService();
         speak.setEnabled(false);
         setModelChoicesEnabled(false);
@@ -1798,6 +1826,16 @@ public final class MainActivity extends Activity {
                 double duration = (double) samples / sampleRate;
                 String log = formatStages(stageTotals);
                 generating = false;
+                if (!streamingEnabled) {
+                    try (InputStream source = new BufferedInputStream(new FileInputStream(wav))) {
+                        source.skip(44);
+                        byte[] buffer = new byte[sampleRate * 2];
+                        for (int count; (count = source.read(buffer)) != -1;) {
+                            if (playStopped) break;
+                            streamChunkNow(java.util.Arrays.copyOf(buffer, count));
+                        }
+                    }
+                }
                 while (!playQueue.offer(new byte[0], 100,
                         java.util.concurrent.TimeUnit.MILLISECONDS) && !playStopped) {
                 }
@@ -1893,6 +1931,11 @@ public final class MainActivity extends Activity {
     }
 
     private void streamChunk(byte[] pcm) {
+        if (!streamingEnabled) return; // play the finished file instead
+        streamChunkNow(pcm);
+    }
+
+    private void streamChunkNow(byte[] pcm) {
         if (playStopped) return;
         if (track == null) {
             int minBuffer = AudioTrack.getMinBufferSize(sampleRate,
@@ -1934,7 +1977,7 @@ public final class MainActivity extends Activity {
                             // playback in the middle of a long text.
                             buffered.add(data);
                             bufferedFrames += data.length / 2;
-                            if (bufferedFrames < sampleRate * 5L) continue;
+                            if (bufferedFrames < sampleRate * (long) bufferSeconds) continue;
                             started = true;
                             for (byte[] part : buffered) {
                                 if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
