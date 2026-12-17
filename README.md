@@ -24,7 +24,7 @@
 
 ## インストール
 
-1. [GitHub Releases](https://github.com/afjk/irodori-android/releases) から ARM64 用 APK を入手してインストールします。
+1. [GitHub Releases](https://github.com/papadenkilab/irodori-android/releases/tag/v0.1.0-preview-trial) から ARM64 用 APK を入手してインストールします。
 2. [Irodori-TTS v5-Small-MF Q8_0 モデル（GGUF、約1.65 GB）](https://huggingface.co/sakasegawa/Irodori-TTS-v5-Small-MF-GGUF/resolve/6b7f6db8ff613a2c176af66abca74abef3164246/Irodori-TTS-1.3B-MF-v5-Q8_0.gguf) を端末の「ダウンロード」などに保存します。
 3. アプリの設定ページで「モデルファイルを選択」から GGUF を取り込むか、モデル（MF／PDD-4step／PDD-2step／v5-Small）を選んでURLから直接ダウンロードし、「読み上げできます」と表示されるまで待ちます。
 4. 文章を入力し、声質を選んで「読み上げる」を押します。
