@@ -610,6 +610,14 @@ public final class MainActivity extends Activity {
         showDetailLog.setOnCheckedChangeListener((view, checked) ->
                 prefs.edit().putBoolean("show_detail_log", checked).apply());
         addTo(settingsPage, showDetailLog, 12);
+        Switch backgroundPlayback = new Switch(this);
+        backgroundPlayback.setText("バックグラウンドでも再生する");
+        backgroundPlayback.setTextSize(15);
+        backgroundPlayback.setTextColor(INK);
+        backgroundPlayback.setChecked(prefs.getBoolean("background_playback", true));
+        backgroundPlayback.setOnCheckedChangeListener((view, checked) ->
+                prefs.edit().putBoolean("background_playback", checked).apply());
+        addTo(settingsPage, backgroundPlayback, 12);
     }
 
     private void toggleRecording() {
@@ -1901,9 +1909,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
-        // Pause streaming playback in the background; leaving it running
-        // makes the buffered audio rush out on return.
-        if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+        // Unless background playback is on, pause in the background;
+        // generation then waits on the bounded queue until return.
+        if (!prefs.getBoolean("background_playback", true)
+                && track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
             try { track.pause(); } catch (Exception ignored) {}
         }
     }
