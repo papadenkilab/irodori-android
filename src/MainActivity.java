@@ -1939,6 +1939,7 @@ public final class MainActivity extends Activity {
                     .build();
             track.setPlaybackRate(sampleRate);
             AudioTrack playing = track;
+            final int writerSeq = generationSeq;
             Thread writer = new Thread(() -> {
                 // Follow speech.wav as generation appends to it, so playback
                 // never backpressures the engine (which inflated its
@@ -1950,7 +1951,7 @@ public final class MainActivity extends Activity {
                     long bufferedFrames = 0;
                     boolean started = false;
                     long position = 44;
-                    while (!playStopped) {
+                    while (!playStopped && writerSeq == generationSeq) {
                         long available = source.length() - position;
                         if (available < 2) {
                             if (generationDone) break;
@@ -1981,7 +1982,7 @@ public final class MainActivity extends Activity {
                         writeFully(playing, data);
                         writtenFrames += data.length / 2;
                     }
-                    if (!playStopped && !started) {
+                    if (!playStopped && writerSeq == generationSeq && !started) {
                         for (byte[] part : buffered) {
                             if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                                 playing.play();
@@ -1990,18 +1991,22 @@ public final class MainActivity extends Activity {
                             writtenFrames += part.length / 2;
                         }
                     }
-                    if (!playStopped) {
-                        while (!playStopped
+                    if (!playStopped && writerSeq == generationSeq) {
+                        while (!playStopped && writerSeq == generationSeq
                                 && (playing.getPlaybackHeadPosition() & 0xffffffffL) < writtenFrames) {
                             Thread.sleep(50);
                         }
                         runOnUiThread(() -> {
-                            if (!closed && !playStopped) finishPlayback("再生が完了しました");
+                            if (!closed && !playStopped && writerSeq == generationSeq) {
+                                finishPlayback("再生が完了しました");
+                            }
                         });
                     }
                 } catch (Exception ignored) {
                     runOnUiThread(() -> {
-                        if (!closed && !playStopped) finishPlayback("再生が完了しました");
+                        if (!closed && !playStopped && writerSeq == generationSeq) {
+                            finishPlayback("再生が完了しました");
+                        }
                     });
                 }
             });
