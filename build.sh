@@ -51,7 +51,7 @@ cmake --build "$native" --parallel "${IRODORI_BUILD_JOBS:-4}" --target irodori-c
 
 package="$root/build/apk-$mode"
 mkdir -p "$package/classes" "$package/dex" "$package/staging/lib/arm64-v8a"
-javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$package/classes" src/MainActivity.java
+javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$package/classes" src/*.java
 "$tools/d8" --min-api 28 --lib "$platform" --output "$package/dex" \
     "$package/classes"/io/github/afjk/irodori/*.class
 set --

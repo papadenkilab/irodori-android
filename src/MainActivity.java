@@ -154,6 +154,9 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(INK);
+        registerReceiver(stopReceiver,
+                new android.content.IntentFilter(PlaybackService.ACTION_STOP),
+                android.content.Context.RECEIVER_NOT_EXPORTED);
         getWindow().setNavigationBarColor(INK);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
@@ -1495,6 +1498,29 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private final android.content.BroadcastReceiver stopReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context, Intent intent) {
+                    stop.performClick();
+                }
+            };
+
+    private void startPlaybackService() {
+        if (!prefs.getBoolean("background_playback", true)) return;
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+        }
+        Intent intent = new Intent(this, PlaybackService.class);
+        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+        else startService(intent);
+    }
+
+    private void stopPlaybackService() {
+        stopService(new Intent(this, PlaybackService.class));
+    }
+
     private void synthesize() {
         String text = input.getText().toString().trim();
         if (text.isEmpty()) {
@@ -1526,6 +1552,7 @@ public final class MainActivity extends Activity {
         boolean pdd = modelIsPdd();
         String decoderKey = prefs.getString("decoder", "original");
         busy = true;
+        startPlaybackService();
         speak.setEnabled(false);
         setModelChoicesEnabled(false);
         status.setText("音声を生成中…");
@@ -1671,6 +1698,7 @@ public final class MainActivity extends Activity {
         if (seq != generationSeq) return; // stale thread from a cancelled run
         generating = false;
         if (generationCancelled) {
+            stopPlaybackService();
             runOnUiThread(() -> {
                 if (closed) return;
                 busy = false;
@@ -1681,6 +1709,7 @@ public final class MainActivity extends Activity {
             return;
         }
         playStopped = true;
+        stopPlaybackService();
         Process process = worker;
         worker = null;
         if (process != null) process.destroy();
@@ -1837,6 +1866,7 @@ public final class MainActivity extends Activity {
     }
 
     private void finishPlayback(String message) {
+        stopPlaybackService();
         releasePlayer();
         busy = false;
         speak.setEnabled(model().length() == modelBytes());
@@ -1927,6 +1957,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        try { unregisterReceiver(stopReceiver); } catch (Exception ignored) {}
+        stopPlaybackService();
         recording = false;
         releasePlayer();
         Process process = worker;
