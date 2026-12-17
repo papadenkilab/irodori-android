@@ -622,6 +622,13 @@ public final class MainActivity extends Activity {
         backgroundPlayback.setTextSize(15);
         backgroundPlayback.setTextColor(INK);
         backgroundPlayback.setChecked(prefs.getBoolean("background_playback", true));
+        if (prefs.getBoolean("background_playback", true)
+                && android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && settingsStatus != null) {
+            settingsStatus.setText("通知なしで再生します（停止ボタンは出ません）");
+        }
         backgroundPlayback.setOnCheckedChangeListener((view, checked) -> {
             prefs.edit().putBoolean("background_playback", checked).apply();
             if (checked) requestNotificationPermission();
@@ -844,7 +851,9 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                workerPid = -1; // rescan next time
+            }
         }
         memoryLabel.setText(String.format(Locale.JAPAN,
                 "メモリ アプリ %d MB / %s空き %d MB / 全体 %d MB%s",
@@ -996,11 +1005,15 @@ public final class MainActivity extends Activity {
                 }
             }
             Exception error = failure;
+            boolean resumable = temporary.length() > 0
+                    && temporary.length() < MODEL_SIZES[index];
             runOnUiThread(() -> {
                 if (closed) return;
                 settingsStatus.setText("モデルのダウンロードに失敗しました。 "
                         + error.getMessage()
-                        + "（途中まで保存してあります。再度押すと続きから再開します）");
+                        + (resumable
+                                ? "（途中まで保存してあります。再度押すと続きから再開します）"
+                                : ""));
                 modelProgress.setVisibility(View.GONE);
                 downloadModel.setEnabled(true);
                 importModel.setEnabled(true);
@@ -1540,6 +1553,7 @@ public final class MainActivity extends Activity {
         if (worker != null) {
             worker.destroy();
             worker = null;
+            workerPid = -1;
         }
         List<String> args = new ArrayList<>(Arrays.asList(
                 new File(getApplicationInfo().nativeLibraryDir, "libirodori.so").getPath(),
@@ -1605,8 +1619,10 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == 1 && grantResults.length > 0
                 && grantResults[0] != android.content.pm.PackageManager.PERMISSION_GRANTED
-                && settingsStatus != null) {
-            settingsStatus.setText("通知なしで再生します（停止ボタンは出ません）");
+                ) {
+            String note = "通知なしで再生します（停止ボタンは出ません）";
+            if (settingsStatus != null) settingsStatus.setText(note);
+            if (status != null) status.setText(note);
         }
     }
 
@@ -1821,6 +1837,7 @@ public final class MainActivity extends Activity {
         stopPlaybackService();
         Process process = worker;
         worker = null;
+        workerPid = -1;
         if (process != null) process.destroy();
         android.util.Log.e("Irodori", "Synthesis failed", error);
         runOnUiThread(() -> {
