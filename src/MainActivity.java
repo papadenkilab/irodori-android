@@ -1828,11 +1828,27 @@ public final class MainActivity extends Activity {
                 generating = false;
                 if (!streamingEnabled) {
                     try (InputStream source = new BufferedInputStream(new FileInputStream(wav))) {
-                        source.skip(44);
+                        long skipped = 0;
+                        while (skipped < 44) {
+                            long step = source.skip(44 - skipped);
+                            if (step <= 0) break;
+                            skipped += step;
+                        }
                         byte[] buffer = new byte[sampleRate * 2];
-                        for (int count; (count = source.read(buffer)) != -1;) {
-                            if (playStopped) break;
-                            streamChunkNow(java.util.Arrays.copyOf(buffer, count));
+                        int filled = 0;
+                        for (int count; (count = source.read(
+                                buffer, filled, buffer.length - filled)) != -1;) {
+                            filled += count;
+                            int even = filled & ~1; // keep 16-bit samples aligned
+                            if (even == buffer.length || even > 0 && count == 0) {
+                                if (playStopped) break;
+                                streamChunkNow(java.util.Arrays.copyOf(buffer, even));
+                                System.arraycopy(buffer, even, buffer, 0, filled - even);
+                                filled -= even;
+                            }
+                        }
+                        if (filled >= 2 && !playStopped) {
+                            streamChunkNow(java.util.Arrays.copyOf(buffer, filled & ~1));
                         }
                     }
                 }
