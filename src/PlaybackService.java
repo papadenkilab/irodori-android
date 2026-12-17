@@ -15,6 +15,14 @@ import android.os.PowerManager;
 public class PlaybackService extends Service {
     static final String ACTION_STOP = "io.github.afjk.irodori.STOP_PLAYBACK";
     private PowerManager.WakeLock wakeLock;
+    private final android.os.Handler handler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable renew = () -> {
+        if (wakeLock != null) {
+            wakeLock.acquire(60 * 60 * 1000L);
+            handler.postDelayed(this.renew, 50 * 60 * 1000L);
+        }
+    };
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -51,10 +59,14 @@ public class PlaybackService extends Service {
             wakeLock.setReferenceCounted(false);
         }
         wakeLock.acquire(60 * 60 * 1000L);
+        // Renew before expiry so very long texts keep playing.
+        handler.removeCallbacks(renew);
+        handler.postDelayed(renew, 50 * 60 * 1000L);
         return START_NOT_STICKY;
     }
 
     @Override public void onDestroy() {
+        handler.removeCallbacks(renew);
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
     }

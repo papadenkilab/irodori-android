@@ -142,6 +142,7 @@ public final class MainActivity extends Activity {
     private volatile boolean generating;
     private volatile boolean generationCancelled;
     private volatile int generationSeq;
+    private volatile int workerPid = -1;
     private Button speak, stop, importModel, importVoice, reflectSettings, saveAudio;
     private TextView status, timing, memoryLabel;
     private AudioTrack track;
@@ -621,8 +622,10 @@ public final class MainActivity extends Activity {
         backgroundPlayback.setTextSize(15);
         backgroundPlayback.setTextColor(INK);
         backgroundPlayback.setChecked(prefs.getBoolean("background_playback", true));
-        backgroundPlayback.setOnCheckedChangeListener((view, checked) ->
-                prefs.edit().putBoolean("background_playback", checked).apply());
+        backgroundPlayback.setOnCheckedChangeListener((view, checked) -> {
+            prefs.edit().putBoolean("background_playback", checked).apply();
+            if (checked) requestNotificationPermission();
+        });
         addTo(settingsPage, backgroundPlayback, 12);
     }
 
@@ -814,8 +817,9 @@ public final class MainActivity extends Activity {
         Process process = worker;
         if (process != null && process.isAlive()) {
             try {
-                int pid = -1;
-                java.io.File[] entries = new java.io.File("/proc").listFiles();
+                int pid = workerPid;
+                java.io.File[] entries = pid > 0 ? null
+                        : new java.io.File("/proc").listFiles();
                 if (entries != null) {
                     for (java.io.File entry : entries) {
                         if (!entry.getName().matches("[0-9]+")) continue;
@@ -825,6 +829,7 @@ public final class MainActivity extends Activity {
                                     StandardCharsets.UTF_8);
                             if (cmdline.contains("libirodori.so")) {
                                 pid = Integer.parseInt(entry.getName());
+                                workerPid = pid;
                                 break;
                             }
                         } catch (Exception ignored) {}
@@ -971,7 +976,11 @@ public final class MainActivity extends Activity {
                     return;
                 } catch (IOException error) {
                     if (closed) return;
-                    if (temporary.length() >= MODEL_SIZES[index]) {
+                    if (error.getMessage() != null
+                            && (error.getMessage().startsWith("指定の")
+                                    || error.getMessage().matches("HTTP 4.."))) {
+                        failure = error; // permanent: retrying cannot help
+                    } else if (temporary.length() >= MODEL_SIZES[index]) {
                         failure = error; // complete but wrong content
                     } else if (attempt == 5) {
                         failure = error;
@@ -1518,6 +1527,7 @@ public final class MainActivity extends Activity {
     }
 
     private void stopWorker() {
+        workerPid = -1;
         if (worker != null) {
             worker.destroy();
             worker = null;
@@ -1582,13 +1592,27 @@ public final class MainActivity extends Activity {
                 }
             };
 
-    private void startPlaybackService() {
-        if (!prefs.getBoolean("background_playback", true)) return;
+    private void requestNotificationPermission() {
         if (android.os.Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                         != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
         }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 1 && grantResults.length > 0
+                && grantResults[0] != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && settingsStatus != null) {
+            settingsStatus.setText("通知なしで再生します（停止ボタンは出ません）");
+        }
+    }
+
+    private void startPlaybackService() {
+        if (!prefs.getBoolean("background_playback", true)) return;
+        requestNotificationPermission();
         Intent intent = new Intent(this, PlaybackService.class);
         if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
         else startService(intent);
@@ -1645,6 +1669,14 @@ public final class MainActivity extends Activity {
                     for (String paragraph : text.split("\\n+")) {
                         for (String sentence : paragraph.split("(?<=[。！？!?])")) {
                             String part = sentence.trim();
+                            // Split very long sentences at commas / by length
+                            // so the engine does not refuse them.
+                            while (part.length() > 80) {
+                                int cut = part.lastIndexOf('、', 80);
+                                if (cut < 30) cut = 79;
+                                parts.add(new String[]{part.substring(0, cut + 1).trim(), "0.3"});
+                                part = part.substring(cut + 1).trim();
+                            }
                             if (!part.isEmpty()) parts.add(new String[]{part, "0.3"});
                         }
                         if (!parts.isEmpty()) parts.get(parts.size() - 1)[1] = "0.7";
@@ -1911,6 +1943,9 @@ public final class MainActivity extends Activity {
                         });
                     }
                 } catch (Exception ignored) {
+                    runOnUiThread(() -> {
+                        if (!closed && !playStopped) finishPlayback("再生が完了しました");
+                    });
                 }
             });
             writer.setDaemon(true);
