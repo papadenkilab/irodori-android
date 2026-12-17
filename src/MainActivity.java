@@ -128,7 +128,7 @@ public final class MainActivity extends Activity {
     private TextView settingsStatus, modelShortcut;
     private ProgressBar modelProgress;
     private EditText modelUrl;
-    private Button downloadModel;
+    private Button downloadModel, deleteModel;
     private EditText cloneName;
     private Button recordButton, createVoiceButton;
     private TextView recordStatus;
@@ -566,6 +566,9 @@ public final class MainActivity extends Activity {
             startActivityForResult(picker, 1);
         });
         addTo(settingsPage, importModel, 6);
+        deleteModel = button("取り込み済みモデルを削除", 0xfff3e2e2, INK);
+        deleteModel.setOnClickListener(view -> confirmDeleteModel());
+        addTo(settingsPage, deleteModel, 6);
 
         addTo(settingsPage, label("言語（language）", 15), 18);
         language = optionSpinner(settingsPage, new String[] {"auto", "ja"}, "language", "auto");
@@ -872,6 +875,7 @@ public final class MainActivity extends Activity {
                     + MODEL_NAMES[modelIndex()] + "（" + modelSizeText() + "）");
         }
         if (speak != null) speak.setEnabled(ready && !busy);
+        if (deleteModel != null) deleteModel.setEnabled(ready && !busy);
         if (status != null && !busy) {
             status.setText(ready ? "読み上げできます"
                     : "設定ページで" + MODEL_NAMES[modelIndex()] + "モデル（"
@@ -904,6 +908,24 @@ public final class MainActivity extends Activity {
                     "モデルを取り込み中… %d%%（%.0f / %.0f MB）",
                     percent, done / 1000000.0, total / 1000000.0));
         });
+    }
+
+    private void confirmDeleteModel() {
+        if (busy || model().length() != modelBytes()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("モデルを削除しますか？")
+                .setMessage(MODEL_NAMES[modelIndex()] + "（" + modelSizeText()
+                        + "）を削除します。再度使うにはダウンロードし直しが必要です。")
+                .setPositiveButton("削除", (dialog, which) -> {
+                    stopWorker();
+                    boolean deleted = model().delete();
+                    updateModelStatus();
+                    if (!deleted) {
+                        modelStatus.setText("モデルを削除できませんでした");
+                    }
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
     }
 
     private void downloadModelFromUrl() {
