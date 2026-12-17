@@ -62,10 +62,9 @@ fi
 cp "$package/dex/classes.dex" "$package/staging/"
 engine="$package/staging/lib/arm64-v8a/libirodori.so"
 cp "$native/irodori-cpu" "$engine"
-if [ "$mode" = release ]; then
-    strip=$(sed -n 's/^CMAKE_STRIP:FILEPATH=//p' "$native/CMakeCache.txt")
-    "$strip" --strip-unneeded "$engine"
-fi
+# Always strip: the engine's debug info alone is over 20 MB.
+strip=$(sed -n 's/^CMAKE_STRIP:FILEPATH=//p' "$native/CMakeCache.txt")
+"$strip" --strip-unneeded "$engine"
 (cd "$package/staging" && zip -q -0 ../base.apk classes.dex lib/arm64-v8a/libirodori.so)
 "$tools/zipalign" -f -P 16 4 "$package/base.apk" "$package/aligned.apk"
 
