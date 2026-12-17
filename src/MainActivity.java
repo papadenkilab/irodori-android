@@ -940,44 +940,86 @@ public final class MainActivity extends Activity {
         importModel.setEnabled(false);
         setModelChoicesEnabled(false);
         executor.execute(() -> {
+            // Keep the .part file so a failed download can resume with a
+            // Range request instead of starting over.
             File temporary = new File(getFilesDir(), MODEL_FILES[index] + ".part");
-            try {
-                java.net.HttpURLConnection connection =
-                        (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                connection.setInstanceFollowRedirects(true);
-                connection.setConnectTimeout(30000);
-                connection.setReadTimeout(60000);
-                int code = connection.getResponseCode();
-                if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                long size = 0;
-                try (InputStream source = new BufferedInputStream(connection.getInputStream());
-                     OutputStream destination = new BufferedOutputStream(new FileOutputStream(temporary))) {
-                    byte[] buffer = new byte[1024 * 1024];
-                    for (int count; (count = source.read(buffer)) != -1;) {
-                        if (closed) throw new InterruptedIOException();
-                        size += count;
-                        if (size > MODEL_SIZES[index]) throw new IOException("モデルのサイズが一致しません");
-                        digest.update(buffer, 0, count);
-                        destination.write(buffer, 0, count);
-                        showModelProgress(size, MODEL_SIZES[index]);
+            Exception failure = null;
+            for (int attempt = 0; attempt < 6 && failure == null; attempt++) {
+                try {
+                    downloadModelPart(url, temporary, index);
+                    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                    long size = 0;
+                    try (InputStream source = new BufferedInputStream(new FileInputStream(temporary))) {
+                        byte[] buffer = new byte[1024 * 1024];
+                        for (int count; (count = source.read(buffer)) != -1;) {
+                            size += count;
+                            digest.update(buffer, 0, count);
+                        }
                     }
-                }
-                verifyAndInstallModel(temporary, size, digest, index);
-            } catch (Exception error) {
-                runOnUiThread(() -> {
+                    verifyAndInstallModel(temporary, size, digest, index);
+                    return;
+                } catch (IOException error) {
                     if (closed) return;
-                    settingsStatus.setText("モデルのダウンロードに失敗しました。 " + error.getMessage());
-                    modelProgress.setVisibility(View.GONE);
-                    downloadModel.setEnabled(true);
-                    importModel.setEnabled(true);
-                    setModelChoicesEnabled(true);
-                    updateModelStatus();
-                });
-            } finally {
-                temporary.delete();
+                    if (temporary.length() >= MODEL_SIZES[index]) {
+                        failure = error; // complete but wrong content
+                    } else if (attempt == 5) {
+                        failure = error;
+                    } else {
+                        runOnUiThread(() -> {
+                            if (!closed) settingsStatus.setText(
+                                    "接続が切れました。続きから再開します…");
+                        });
+                        try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                    }
+                } catch (Exception error) {
+                    failure = error;
+                }
             }
+            Exception error = failure;
+            runOnUiThread(() -> {
+                if (closed) return;
+                settingsStatus.setText("モデルのダウンロードに失敗しました。 "
+                        + error.getMessage()
+                        + "（途中まで保存してあります。再度押すと続きから再開します）");
+                modelProgress.setVisibility(View.GONE);
+                downloadModel.setEnabled(true);
+                importModel.setEnabled(true);
+                setModelChoicesEnabled(true);
+                updateModelStatus();
+            });
         });
+    }
+
+    private void downloadModelPart(String url, File temporary, int index) throws Exception {
+        long existing = temporary.length();
+        if (existing > MODEL_SIZES[index]) {
+            temporary.delete();
+            existing = 0;
+        }
+        if (existing == MODEL_SIZES[index]) return;
+        java.net.HttpURLConnection connection =
+                (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(30000);
+        connection.setReadTimeout(60000);
+        if (existing > 0) connection.setRequestProperty("Range", "bytes=" + existing + "-");
+        int code = connection.getResponseCode();
+        if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+        boolean append = existing > 0 && code == 206;
+        long size = append ? existing : 0;
+        try (InputStream source = new BufferedInputStream(connection.getInputStream());
+             OutputStream destination = new BufferedOutputStream(
+                     new FileOutputStream(temporary, append))) {
+            byte[] buffer = new byte[1024 * 1024];
+            for (int count; (count = source.read(buffer)) != -1;) {
+                if (closed) throw new InterruptedIOException();
+                size += count;
+                if (size > MODEL_SIZES[index]) throw new IOException("モデルのサイズが一致しません");
+                destination.write(buffer, 0, count);
+                showModelProgress(size, MODEL_SIZES[index]);
+            }
+        }
+        if (size < MODEL_SIZES[index]) throw new IOException("ダウンロードが途中で終わりました");
     }
 
     private void verifyAndInstallModel(File temporary, long size, MessageDigest digest, int index)
