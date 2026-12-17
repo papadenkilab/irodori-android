@@ -11,6 +11,7 @@ import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -118,7 +119,10 @@ public final class MainActivity extends Activity {
     private SeekBar seedBar, stepsBar, speedBar, durationBar;
     private CheckBox seedRandom, stepsDefault, speedDefault, durationDefault;
     private TextView seedValue, stepsValue, speedValue, durationValue;
-    private Spinner threads, precision, language, decoder, modelChoice;
+    private Spinner threads, precision, language, decoder, modelChoice, mainModelChoice;
+    private TextView mainModelLabel;
+    private final java.util.List<Integer> mainModelIndices = new java.util.ArrayList<>();
+    private ArrayAdapter<String> mainModelAdapter;
     private Switch keepTail, showDetailLog;
     private LinearLayout mainPage, settingsPage, voiceList;
     private TextView modelStatus;
@@ -136,9 +140,15 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private volatile boolean workerDirty = true;
     private boolean busy;
-    private Button speak, stop, importModel, importVoice, reflectSettings;
-    private TextView status, timing;
+    private volatile boolean generating;
+    private volatile boolean generationCancelled;
+    private Button speak, stop, importModel, importVoice, reflectSettings, saveAudio;
+    private TextView status, timing, memoryLabel;
     private MediaPlayer player;
+    private AudioTrack track;
+    private final java.util.concurrent.BlockingQueue<byte[]> playQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>();
+    private volatile boolean playStopped;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -247,11 +257,11 @@ public final class MainActivity extends Activity {
         input = new EditText(this);
         input.setTextColor(INK);
         input.setHint("読み上げたい文章を入力");
-        input.setText("こんにちは。今日はどんな一日でしたか？");
+        input.setText("[excited, cheerful, laughing]おはよう！[laughing through speech]今日もいい天気だね！[breathy chuckle]公園で遊ぼうよ！[cheerful, gentle]あ、見て見て。[surprised, excited]わあ、大きな虹が出てる！[happy gasp]すごい、きれいだね。[gentle, warm]風が気持ちいいなあ。[soft giggle]鳥さんも歌ってるみたい。[curious, cheerful]ねえ、あの雲、何の形に見える？[playful giggle]わたしは大きな魚だと思うな。[excited]あっ、ちょうちょが来た！[soft whisper]しー、静かにね。逃げちゃうから。[gentle, amazed]わあ、花の蜜を吸ってる。[warm chuckle]おいしいのかなあ。[playful, cheerful]ねえねえ、かけっこしよう！[laughing]よーい、どん！[excited, laughing]待って待って、速すぎるよ！[breathless giggle]はあ、はあ。[surprised]あ、転んじゃった。[gentle, concerned]大丈夫？痛くない？[relieved, cheerful]よかった、笑ってる。[soft giggle]強いねえ。[warm, gentle]おなかすいたね。おにぎり食べよう。[happy hum]んー、おいしい！[sleepy, gentle]なんだか眠くなってきた。[soft yawn]木陰で少し休もうか。[tired, gentle]はあ、疲れたけど楽しかったね。[soft breathy giggle]また明日も遊ぼうね。[cheerful, warm]ばいばい！[laughing]またねー！");
         input.setTextSize(18);
         input.setGravity(Gravity.TOP);
         input.setMinLines(3);
-        input.setMaxLines(7);
+        input.setMaxLines(30);
         input.setPadding(dp(14), dp(12), dp(14), dp(12));
         input.setBackground(surface(Color.WHITE));
         addTo(mainPage, input, 6);
@@ -273,6 +283,26 @@ public final class MainActivity extends Activity {
         });
         addTo(mainPage, voice, 2);
 
+        mainModelLabel = label("モデル", 15);
+        addTo(mainPage, mainModelLabel, 16);
+        mainModelChoice = new Spinner(this);
+        mainModelChoice.setContentDescription("モデル");
+        mainModelAdapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, new java.util.ArrayList<>());
+        mainModelChoice.setAdapter(mainModelAdapter);
+        mainModelChoice.setMinimumHeight(dp(48));
+        mainModelChoice.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent,
+                    View view, int position, long id) {
+                if (position < mainModelIndices.size()
+                        && mainModelIndices.get(position) != modelIndex()) {
+                    selectModel(mainModelIndices.get(position));
+                }
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+        addTo(mainPage, mainModelChoice, 2);
+
         reflectSettings = button("設定変更を反映（エンジン再起動）", 0xfff6e3c5, INK);
         reflectSettings.setVisibility(View.GONE);
         reflectSettings.setOnClickListener(view -> {
@@ -285,7 +315,13 @@ public final class MainActivity extends Activity {
         addTo(mainPage, speak, 16);
         stop = button("再生を停止", 0xffdcece6, INK);
         stop.setEnabled(false);
-        stop.setOnClickListener(view -> finishPlayback("停止しました"));
+        stop.setOnClickListener(view -> {
+            if (generating) {
+                generationCancelled = true;
+                stopWorker();
+            }
+            finishPlayback("停止しました");
+        });
         addTo(mainPage, stop, 4);
 
         status = label("", 15);
@@ -295,6 +331,21 @@ public final class MainActivity extends Activity {
         timing.setPadding(dp(14), dp(12), dp(14), dp(12));
         timing.setBackground(surface(0xffe4f0eb));
         addTo(mainPage, timing, 8);
+        memoryLabel = label("", 14);
+        memoryLabel.setVisibility(View.GONE);
+        addTo(mainPage, memoryLabel, 4);
+        saveAudio = button("生成した音声を保存", 0xffdcece6, INK);
+        saveAudio.setEnabled(false);
+        saveAudio.setOnClickListener(view -> {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("audio/wav")
+                    .putExtra(Intent.EXTRA_TITLE, "irodori-"
+                            + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.JAPAN)
+                                    .format(new java.util.Date()) + ".wav");
+            startActivityForResult(intent, 3);
+        });
+        addTo(mainPage, saveAudio, 8);
 
         Button settings = button("設定（声の登録・モデル・詳細）", 0xffdcece6, INK);
         settings.setOnClickListener(view -> showSettings(true));
@@ -474,12 +525,7 @@ public final class MainActivity extends Activity {
         modelChoice.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent,
                     View view, int position, long id) {
-                if (position != modelIndex()) {
-                    prefs.edit().putInt("model_index", position).apply();
-                    modelUrl.setText(modelUrlFor(position));
-                    setWorkerDirty();
-                    updateModelStatus();
-                }
+                if (position != modelIndex()) selectModel(position);
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
@@ -692,7 +738,108 @@ public final class MainActivity extends Activity {
         return String.format(Locale.JAPAN, "約%.2f GB", modelBytes() / 1000000000.0);
     }
 
+    private void setModelChoicesEnabled(boolean enabled) {
+        if (modelChoice != null) modelChoice.setEnabled(enabled);
+        if (mainModelChoice != null) mainModelChoice.setEnabled(enabled);
+    }
+
+    private void selectModel(int position) {
+        prefs.edit().putInt("model_index", position).apply();
+        if (modelChoice != null && modelChoice.getSelectedItemPosition() != position) {
+            modelChoice.setSelection(position);
+        }
+        if (modelUrl != null) modelUrl.setText(modelUrlFor(position));
+        setWorkerDirty();
+        updateModelStatus();
+    }
+
+    private void refreshMainModelChoice() {
+        if (mainModelChoice == null) return;
+        mainModelIndices.clear();
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (int i = 0; i < MODEL_FILES.length; i++) {
+            if (new File(getFilesDir(), MODEL_FILES[i]).length() == MODEL_SIZES[i]) {
+                mainModelIndices.add(i);
+                names.add(MODEL_NAMES[i]);
+            }
+        }
+        mainModelAdapter.clear();
+        mainModelAdapter.addAll(names);
+        mainModelAdapter.notifyDataSetChanged();
+        int selected = mainModelIndices.indexOf(modelIndex());
+        if (selected >= 0) mainModelChoice.setSelection(selected);
+        int visibility = mainModelIndices.size() >= 2 ? View.VISIBLE : View.GONE;
+        mainModelChoice.setVisibility(visibility);
+        mainModelLabel.setVisibility(visibility);
+    }
+
+    private final android.os.Handler memoryHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean memoryUpdating;
+
+    private void updateMemoryLabel() {
+        if (memoryLabel == null) return;
+        boolean show = prefs.getBoolean("show_detail_log", false);
+        memoryLabel.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        android.app.ActivityManager manager =
+                (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        android.app.ActivityManager.MemoryInfo info =
+                new android.app.ActivityManager.MemoryInfo();
+        manager.getMemoryInfo(info);
+        long appPss = android.os.Debug.getPss() / 1024;
+        String workerText = "";
+        Process process = worker;
+        if (process != null && process.isAlive()) {
+            try {
+                int pid = -1;
+                java.io.File[] entries = new java.io.File("/proc").listFiles();
+                if (entries != null) {
+                    for (java.io.File entry : entries) {
+                        if (!entry.getName().matches("[0-9]+")) continue;
+                        try {
+                            String cmdline = new String(java.nio.file.Files.readAllBytes(
+                                    java.nio.file.Paths.get(entry.getPath(), "cmdline")),
+                                    StandardCharsets.UTF_8);
+                            if (cmdline.contains("libirodori.so")) {
+                                pid = Integer.parseInt(entry.getName());
+                                break;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+                for (String line : java.nio.file.Files.readAllLines(
+                        java.nio.file.Paths.get("/proc/" + pid + "/status"))) {
+                    if (line.startsWith("VmRSS:")) {
+                        long rssKb = Long.parseLong(line.replaceAll("[^0-9]", ""));
+                        workerText = String.format(Locale.JAPAN,
+                                "エンジン %d MB\n", rssKb / 1024);
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        memoryLabel.setText(String.format(Locale.JAPAN,
+                "メモリ アプリ %d MB / %s空き %d MB / 全体 %d MB%s",
+                appPss, workerText, info.availMem / 1048576, info.totalMem / 1048576,
+                info.lowMemory ? "（不足気味）" : ""));
+    }
+
+    private void startMemoryUpdates() {
+        if (memoryUpdating) return;
+        memoryUpdating = true;
+        memoryHandler.post(new Runnable() {
+            @Override public void run() {
+                if (closed) { memoryUpdating = false; return; }
+                updateMemoryLabel();
+                memoryHandler.postDelayed(this, 1000);
+            }
+        });
+    }
+
     private void updateModelStatus() {
+        startMemoryUpdates();
+        refreshMainModelChoice();
         boolean ready = model().length() == modelBytes();
         if (modelStatus != null) {
             modelStatus.setText(ready
@@ -750,7 +897,7 @@ public final class MainActivity extends Activity {
         prefs.edit().putString("model_url_" + index, url).apply();
         downloadModel.setEnabled(false);
         importModel.setEnabled(false);
-        modelChoice.setEnabled(false);
+        setModelChoicesEnabled(false);
         executor.execute(() -> {
             File temporary = new File(getFilesDir(), MODEL_FILES[index] + ".part");
             try {
@@ -783,7 +930,7 @@ public final class MainActivity extends Activity {
                     modelProgress.setVisibility(View.GONE);
                     downloadModel.setEnabled(true);
                     importModel.setEnabled(true);
-                    modelChoice.setEnabled(true);
+                    setModelChoicesEnabled(true);
                     updateModelStatus();
                 });
             } finally {
@@ -810,7 +957,7 @@ public final class MainActivity extends Activity {
             modelProgress.setVisibility(View.GONE);
             downloadModel.setEnabled(true);
             importModel.setEnabled(true);
-            modelChoice.setEnabled(true);
+            setModelChoicesEnabled(true);
             settingsStatus.setText("モデルを登録しました");
             updateModelStatus();
             warmUp();
@@ -1148,11 +1295,29 @@ public final class MainActivity extends Activity {
             importVoices(data);
             return;
         }
+        if (request == 3) {
+            if (data.getData() == null) return;
+            Uri destination = data.getData();
+            executor.execute(() -> {
+                try (InputStream source = new FileInputStream(new File(getCacheDir(), "speech.wav"));
+                     OutputStream output = getContentResolver().openOutputStream(destination)) {
+                    if (output == null) throw new IOException("保存先を開けません");
+                    byte[] buffer = new byte[65536];
+                    for (int count; (count = source.read(buffer)) != -1;) {
+                        output.write(buffer, 0, count);
+                    }
+                    runOnUiThread(() -> status.setText("音声を保存しました"));
+                } catch (Exception error) {
+                    runOnUiThread(() -> status.setText("音声を保存できませんでした"));
+                }
+            });
+            return;
+        }
         if (request != 1 || data.getData() == null) return;
         int index = modelIndex();
         importModel.setEnabled(false);
         downloadModel.setEnabled(false);
-        modelChoice.setEnabled(false);
+        setModelChoicesEnabled(false);
         settingsStatus.setText("モデルを取り込み中…");
         showModelProgress(0, MODEL_SIZES[index]);
         executor.execute(() -> {
@@ -1179,7 +1344,7 @@ public final class MainActivity extends Activity {
                     if (closed) return;
                     importModel.setEnabled(true);
                     downloadModel.setEnabled(true);
-                    modelChoice.setEnabled(true);
+                    setModelChoicesEnabled(true);
                     modelProgress.setVisibility(View.GONE);
                     settingsStatus.setText("モデルの取り込みに失敗しました。 " + error.getMessage());
                     updateModelStatus();
@@ -1193,7 +1358,7 @@ public final class MainActivity extends Activity {
     private void warmUp() {
         busy = true;
         speak.setEnabled(false);
-        modelChoice.setEnabled(false);
+        setModelChoicesEnabled(false);
         status.setText("モデルを読み込み中…");
         executor.execute(() -> {
             try {
@@ -1202,7 +1367,7 @@ public final class MainActivity extends Activity {
                     if (closed) return;
                     busy = false;
                     speak.setEnabled(true);
-                    modelChoice.setEnabled(true);
+                    setModelChoicesEnabled(true);
                     status.setText("読み上げできます");
                 });
             } catch (Exception error) {
@@ -1334,62 +1499,136 @@ public final class MainActivity extends Activity {
         String languageText = (String) language.getSelectedItem();
         boolean keepTailValue = keepTail.isChecked();
         releasePlayer();
+        playStopped = false;
+        generationCancelled = false;
+        generating = true;
+        playQueue.clear();
         ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(input.getWindowToken(), 0);
         boolean pdd = modelIsPdd();
         String decoderKey = prefs.getString("decoder", "original");
         busy = true;
         speak.setEnabled(false);
-        modelChoice.setEnabled(false);
+        setModelChoicesEnabled(false);
         status.setText("音声を生成中…");
         timing.setText("生成時間  —\n音声の長さ  —");
         executor.execute(() -> {
             try {
                 connect();
-                String id = Integer.toString(++requestId);
-                JSONObject request = new JSONObject().put("type", "synthesize").put("id", id)
-                        .put("text", text).put("voice", selected)
-                        .put("language", languageText).put("keep_tail", keepTailValue);
-                if (!instructionText.isEmpty()) request.put("instructions", instructionText);
-                if (useSeed) request.put("seed", seedValueInt);
-                if (useSteps && !pdd) request.put("steps", stepsValueInt);
-                if (pdd) request.put("codec_decoder", decoderKey);
-                if (useSpeed) request.put("speed", speedValueDouble);
-                if (useDuration) request.put("duration_scale", durationValueDouble);
+                // The engine refuses long text in the voice "none" because each
+                // split part would draw its own voice. Split here and reuse one
+                // seed so the standard voice keeps the same voice throughout.
+                java.util.List<String[]> parts = new java.util.ArrayList<>();
+                if ("none".equals(selected) && text.length() > 80) {
+                    for (String paragraph : text.split("\\n+")) {
+                        for (String sentence : paragraph.split("(?<=[。！？!?])")) {
+                            String part = sentence.trim();
+                            if (!part.isEmpty()) parts.add(new String[]{part, "0.3"});
+                        }
+                        if (!parts.isEmpty()) parts.get(parts.size() - 1)[1] = "0.7";
+                    }
+                }
+                if (parts.isEmpty()) parts.add(new String[]{text, "0"});
+                int seed = useSeed ? seedValueInt
+                        : (parts.size() > 1 ? new java.util.Random().nextInt(100000) : -1);
                 long start = SystemClock.elapsedRealtime();
-                requests.write(request.toString());
-                requests.newLine();
-                requests.flush();
-
                 File wav = new File(getCacheDir(), "speech.wav");
-                int samples;
-                double seconds;
-                String stageLog = "";
+                int samples = 0;
+                java.util.Map<String, double[]> stageTotals = new java.util.HashMap<>();
                 try (RandomAccessFile output = new RandomAccessFile(wav, "rw")) {
                     output.setLength(0);
                     output.seek(44);
-                    while (true) {
-                        JSONObject message = response();
-                        if (!id.equals(message.optString("id"))) throw workerError(message);
-                        String type = message.getString("type");
-                        if ("chunk".equals(type)) {
-                            output.write(Base64.decode(message.getString("pcm"), Base64.DEFAULT));
-                        } else if ("end".equals(type)) {
-                            seconds = (SystemClock.elapsedRealtime() - start) / 1000.0;
-                            samples = message.getInt("samples");
-                            stageLog = stageLog(message);
-                            if (samples <= 0 || output.length() != 44L + samples * 2L) {
-                                throw new IOException("音声データが不完全です");
+                    byte[] previousPcm = null;
+                    String previousText = null;
+                    for (int i = 0; i < parts.size(); i++) {
+                      for (int attempt = 0; attempt < 2; attempt++) {
+                        // Continue from the previous sentence so the standard
+                        // voice does not change between sentences. The same
+                        // seed alone does not fix the voice across texts.
+                        boolean continuation = previousPcm != null && attempt == 0;
+                        String id = Integer.toString(++requestId);
+                        JSONObject request = new JSONObject().put("type", "synthesize").put("id", id)
+                                .put("text", parts.get(i)[0]).put("voice", selected)
+                                .put("language", languageText).put("keep_tail", keepTailValue);
+                        if (!instructionText.isEmpty()) request.put("instructions", instructionText);
+                        if (seed >= 0) request.put("seed", seed);
+                        if (useSteps && !pdd) request.put("steps", stepsValueInt);
+                        if (pdd) request.put("codec_decoder", decoderKey);
+                        if (useSpeed) request.put("speed", speedValueDouble);
+                        if (useDuration) request.put("duration_scale", durationValueDouble);
+                        if (continuation) {
+                            request.put("sample_rate", sampleRate)
+                                    .put("original_text", previousText);
+                            int seq = 0;
+                            for (int offset = 0; offset < previousPcm.length; offset += 96000) {
+                                int length = Math.min(96000, previousPcm.length - offset);
+                                JSONObject chunk = new JSONObject().put("type", "chunk")
+                                        .put("id", id).put("seq", seq++)
+                                        .put("pcm", Base64.encodeToString(
+                                                previousPcm, offset, length, Base64.NO_WRAP));
+                                requests.write(chunk.toString());
+                                requests.newLine();
                             }
-                            writeHeader(output, samples * 2, sampleRate);
-                            break;
-                        } else {
-                            throw workerError(message);
                         }
+                        requests.write(request.toString());
+                        requests.newLine();
+                        requests.flush();
+                        int partSamples = 0;
+                        java.io.ByteArrayOutputStream partPcm =
+                                new java.io.ByteArrayOutputStream();
+                        boolean retryPlain = false;
+                        while (true) {
+                            if (generationCancelled) throw new InterruptedIOException();
+                            JSONObject message = response();
+                            if (!id.equals(message.optString("id"))) throw workerError(message);
+                            String type = message.getString("type");
+                            if ("chunk".equals(type)) {
+                                byte[] pcm = Base64.decode(message.getString("pcm"), Base64.DEFAULT);
+                                output.write(pcm);
+                                streamChunk(pcm);
+                                partPcm.write(pcm);
+                                partSamples += pcm.length / 2;
+                            } else if ("end".equals(type)) {
+                                if (message.getInt("samples") != partSamples) {
+                                    throw new IOException("音声データが不完全です");
+                                }
+                                addStages(stageTotals, message);
+                                break;
+                            } else if (continuation && partSamples == 0
+                                    && message.toString().contains("continue")) {
+                                // Engine without continuation support: retry plain.
+                                retryPlain = true;
+                                break;
+                            } else {
+                                throw workerError(message);
+                            }
+                        }
+                        if (retryPlain) continue;
+                        // Anchor every later sentence to the first one;
+                        // chaining sentence to sentence drifts over time.
+                        if (previousPcm == null) {
+                            previousPcm = partPcm.toByteArray();
+                            previousText = parts.get(i)[0];
+                        }
+                        samples += partSamples;
+                        if (i + 1 < parts.size()) {
+                            int silence = (int) (Double.parseDouble(parts.get(i)[1]) * sampleRate);
+                            byte[] zeros = new byte[silence * 2];
+                            output.write(zeros);
+                            streamChunk(zeros);
+                            samples += silence;
+                        }
+                        break;
+                      }
                     }
+                    if (samples <= 0) throw new IOException("音声データが不完全です");
+                    writeHeader(output, samples * 2, sampleRate);
                 }
+                double seconds = (SystemClock.elapsedRealtime() - start) / 1000.0;
                 double duration = (double) samples / sampleRate;
-                String log = stageLog;
-                runOnUiThread(() -> play(wav, seconds, duration, log));
+                String log = formatStages(stageTotals);
+                generating = false;
+                playQueue.offer(new byte[0]);
+                runOnUiThread(() -> showTiming(seconds, duration, log));
             } catch (Exception error) {
                 reportError(error);
             }
@@ -1408,6 +1647,18 @@ public final class MainActivity extends Activity {
     }
 
     private void reportError(Exception error) {
+        generating = false;
+        if (generationCancelled) {
+            runOnUiThread(() -> {
+                if (closed) return;
+                busy = false;
+                speak.setEnabled(model().length() == modelBytes());
+                setModelChoicesEnabled(true);
+                status.setText("停止しました");
+            });
+            return;
+        }
+        playStopped = true;
         Process process = worker;
         worker = null;
         if (process != null) process.destroy();
@@ -1416,26 +1667,146 @@ public final class MainActivity extends Activity {
             if (closed) return;
             busy = false;
             speak.setEnabled(model().length() == modelBytes());
-            modelChoice.setEnabled(true);
+            setModelChoicesEnabled(true);
             status.setText("処理に失敗しました。 " + error.getMessage());
         });
     }
 
-    private String stageLog(JSONObject message) {
+    private void addStages(java.util.Map<String, double[]> totals, JSONObject message) {
         try {
             JSONObject stages = message.getJSONObject("stages");
-            StringBuilder out = new StringBuilder();
-            String[][] names = {{"text", "テキスト"}, {"duration", "長さ予測"},
-                    {"prepare", "準備"}, {"sampling", "サンプリング"}, {"codec", "デコード"}};
-            for (String[] name : names) {
-                org.json.JSONArray values = stages.getJSONArray(name[0]);
-                out.append(String.format(Locale.JAPAN, "%s %.2f秒 (%.1f GMAC)\n",
-                        name[1], values.getDouble(0), values.getDouble(1) / 1e9));
+            java.util.Iterator<String> keys = stages.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                org.json.JSONArray values = stages.getJSONArray(key);
+                double[] total = totals.computeIfAbsent(key, k -> new double[2]);
+                total[0] += values.getDouble(0);
+                total[1] += values.getDouble(1);
             }
-            return out.toString().trim();
-        } catch (Exception ignored) {
-            return "";
+        } catch (Exception ignored) {}
+    }
+
+    private String formatStages(java.util.Map<String, double[]> totals) {
+        String[][] names = {{"text", "テキスト"}, {"duration", "長さ予測"},
+                {"prepare", "準備"}, {"history", "前の音声"}, {"sampling", "サンプリング"},
+                {"codec", "デコード"}};
+        StringBuilder out = new StringBuilder();
+        for (String[] name : names) {
+            double[] values = totals.get(name[0]);
+            if (values == null) continue;
+            out.append(String.format(Locale.JAPAN, "%s %.2f秒 (%.1f GMAC)\n",
+                    name[1], values[0], values[1] / 1e9));
         }
+        return out.toString().trim();
+    }
+
+
+    private void writeFully(AudioTrack track, byte[] data) {
+        // AudioTrack.write may accept only part of a large chunk; dropping
+        // the rest makes playback skip ahead like fast-forward.
+        int offset = 0;
+        while (offset < data.length && !playStopped) {
+            int written = track.write(data, offset, data.length - offset);
+            if (written <= 0) {
+                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+                continue;
+            }
+            offset += written;
+        }
+    }
+
+    private void streamChunk(byte[] pcm) {
+        if (playStopped) return;
+        if (track == null) {
+            int minBuffer = AudioTrack.getMinBufferSize(sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setBufferSizeInBytes(Math.max(minBuffer, sampleRate))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            track.setPlaybackRate(sampleRate);
+            AudioTrack playing = track;
+            Thread writer = new Thread(() -> {
+                try {
+                    long writtenFrames = 0;
+                    java.util.List<byte[]> buffered = new java.util.ArrayList<>();
+                    long bufferedFrames = 0;
+                    boolean started = false;
+                    while (true) {
+                        byte[] data = playQueue.take();
+                        if (data.length == 0) {
+                            for (byte[] part : buffered) {
+                                if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                                    playing.play();
+                                }
+                                writeFully(playing, part);
+                                writtenFrames += part.length / 2;
+                            }
+                            break;
+                        }
+                        if (playStopped) continue;
+                        if (!started) {
+                            // Pre-buffer so slow generation does not starve
+                            // playback in the middle of a long text.
+                            buffered.add(data);
+                            bufferedFrames += data.length / 2;
+                            if (bufferedFrames < sampleRate * 5L) continue;
+                            started = true;
+                            for (byte[] part : buffered) {
+                                if (playing.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                                    playing.play();
+                                }
+                                writeFully(playing, part);
+                                writtenFrames += part.length / 2;
+                            }
+                            buffered.clear();
+                            continue;
+                        }
+                        writeFully(playing, data);
+                        writtenFrames += data.length / 2;
+                    }
+                    if (!playStopped) {
+                        // Wait until every written frame has actually played.
+                        while (!playStopped
+                                && (playing.getPlaybackHeadPosition() & 0xffffffffL) < writtenFrames) {
+                            Thread.sleep(50);
+                        }
+                        runOnUiThread(() -> {
+                            if (!closed && !playStopped) finishPlayback("再生が完了しました");
+                        });
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            writer.setDaemon(true);
+            writer.start();
+            runOnUiThread(() -> {
+                if (closed) return;
+                status.setText("再生中");
+                stop.setEnabled(true);
+            });
+        }
+        playQueue.offer(pcm);
+    }
+
+    private void showTiming(double seconds, double duration, String stageLog) {
+        if (closed) return;
+        String text = String.format(Locale.JAPAN, "生成時間  %.2f 秒\n音声の長さ  %.2f 秒", seconds, duration);
+        if (prefs.getBoolean("show_detail_log", false) && !stageLog.isEmpty()) {
+            text += "\n" + stageLog;
+        }
+        timing.setText(text);
+        busy = false;
+        speak.setEnabled(model().length() == modelBytes());
+        setModelChoicesEnabled(true);
+        if (saveAudio != null) saveAudio.setEnabled(true);
     }
 
     private void play(File wav, double seconds, double duration, String stageLog) {
@@ -1458,7 +1829,7 @@ public final class MainActivity extends Activity {
                 stop.setEnabled(true);
                 busy = false;
                 speak.setEnabled(true);
-                modelChoice.setEnabled(true);
+                setModelChoicesEnabled(true);
                 media.start();
             });
             player.setOnCompletionListener(media -> finishPlayback("再生が完了しました"));
@@ -1476,7 +1847,7 @@ public final class MainActivity extends Activity {
         releasePlayer();
         busy = false;
         speak.setEnabled(model().length() == modelBytes());
-        modelChoice.setEnabled(true);
+        setModelChoicesEnabled(true);
         status.setText(message);
     }
 
@@ -1484,6 +1855,13 @@ public final class MainActivity extends Activity {
         if (player != null) {
             player.release();
             player = null;
+        }
+        if (track != null) {
+            playStopped = true;
+            try { track.pause(); track.flush(); } catch (Exception ignored) {}
+            track.release();
+            track = null;
+            playQueue.clear();
         }
         stop.setEnabled(false);
     }
@@ -1538,6 +1916,23 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(top);
         content.addView(view, params);
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        // Pause streaming playback in the background; leaving it running
+        // makes the buffered audio rush out on return.
+        if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+            try { track.pause(); } catch (Exception ignored) {}
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (track != null && !playStopped
+                && track.getPlayState() == AudioTrack.PLAYSTATE_PAUSED) {
+            try { track.play(); } catch (Exception ignored) {}
+        }
     }
 
     @Override protected void onDestroy() {
