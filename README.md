@@ -22,6 +22,19 @@
   あわせて、次回読み上げ時にエンジンを再起動して反映します。
 - 設定は端末に保存され、次回起動時も保持されます。合成後に端末のメディア音量で再生し、**生成時間**と**音声の長さ**を表示します。生成時間には、起動時のモデル読み込みは含まれません。設定で生成時間の詳細表示を有効にすると、段階別の内訳も表示します。デコーダーは標準・蒸留 w768・蒸留 w384 から選べます。画面を開いている間は同じ合成プロセスでモデルを再利用します。
 
+## 試作機能（feature/trial-features）
+
+- **ストリーミング再生**: 生成が終わる前に、できあがった分から再生を
+  始めます（5秒先行バッファ）。停止ボタンで生成も止められます。
+- **標準の声の長文**: 文ごとに分割して合成し、最初の文の続きとして
+  声を引き継ぐので、途中で声が変わりません。
+- **メイン画面のモデル選択**: 複数モデルを取り込み済みの場合に表示します。
+- **生成した音声の保存**: WAVファイルとして保存できます。
+- **メモリ表示**: 詳細表示がオンのとき、リアルタイムのメモリ使用量と
+  空き容量を表示します。
+- 感情タグ・演技タグ入りの台本を初期文章にし、入力欄は文章に合わせて
+  大きくなります。
+
 ## インストール
 
 1. [GitHub Releases](https://github.com/papadenkilab/irodori-android/releases/tag/v0.1.0-preview-trial) から ARM64 用 APK を入手してインストールします。
@@ -38,7 +51,7 @@
 JDK 11 以上、CMake 3.20 以上、Git、zip、Android SDK Platform 35、Build Tools 35.0.0、Android NDK r29（29.0.14206865）を用意します。
 
 ```sh
-git clone https://github.com/afjk/irodori-android.git
+git clone -b feature/trial-features https://github.com/papadenkilab/irodori-android.git
 cd irodori-android
 export ANDROID_HOME=/path/to/android-sdk
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"

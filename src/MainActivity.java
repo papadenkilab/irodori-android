@@ -8,7 +8,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
-import android.media.MediaPlayer;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
@@ -142,12 +141,14 @@ public final class MainActivity extends Activity {
     private boolean busy;
     private volatile boolean generating;
     private volatile boolean generationCancelled;
+    private volatile int generationSeq;
     private Button speak, stop, importModel, importVoice, reflectSettings, saveAudio;
     private TextView status, timing, memoryLabel;
-    private MediaPlayer player;
     private AudioTrack track;
+    // Bounded so a fast generation cannot pile a whole long text of PCM
+    // into memory; streamChunk blocks when playback falls behind.
     private final java.util.concurrent.BlockingQueue<byte[]> playQueue =
-            new java.util.concurrent.LinkedBlockingQueue<>();
+            new java.util.concurrent.ArrayBlockingQueue<>(8);
     private volatile boolean playStopped;
 
     @Override public void onCreate(Bundle state) {
@@ -313,14 +314,21 @@ public final class MainActivity extends Activity {
         speak = button("読み上げる", TEAL, Color.WHITE);
         speak.setOnClickListener(view -> synthesize());
         addTo(mainPage, speak, 16);
-        stop = button("再生を停止", 0xffdcece6, INK);
+        stop = button("停止", 0xffdcece6, INK);
         stop.setEnabled(false);
         stop.setOnClickListener(view -> {
             if (generating) {
+                // Keep speak/model disabled until the generation thread
+                // has cleaned up in reportError; re-enabling here races
+                // with the next generation.
                 generationCancelled = true;
                 stopWorker();
+                releasePlayer();
+                saveAudio.setEnabled(false);
+                status.setText("停止しました");
+            } else {
+                finishPlayback("停止しました");
             }
-            finishPlayback("停止しました");
         });
         addTo(mainPage, stop, 4);
 
@@ -1371,7 +1379,7 @@ public final class MainActivity extends Activity {
                     status.setText("読み上げできます");
                 });
             } catch (Exception error) {
-                reportError(error);
+                reportError(error, generationSeq);
             }
         });
     }
@@ -1502,7 +1510,10 @@ public final class MainActivity extends Activity {
         playStopped = false;
         generationCancelled = false;
         generating = true;
+        final int genSeq = ++generationSeq;
         playQueue.clear();
+        stop.setEnabled(true);
+        saveAudio.setEnabled(false);
         ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(input.getWindowToken(), 0);
         boolean pdd = modelIsPdd();
         String decoderKey = prefs.getString("decoder", "original");
@@ -1627,10 +1638,12 @@ public final class MainActivity extends Activity {
                 double duration = (double) samples / sampleRate;
                 String log = formatStages(stageTotals);
                 generating = false;
-                playQueue.offer(new byte[0]);
+                while (!playQueue.offer(new byte[0], 100,
+                        java.util.concurrent.TimeUnit.MILLISECONDS) && !playStopped) {
+                }
                 runOnUiThread(() -> showTiming(seconds, duration, log));
             } catch (Exception error) {
-                reportError(error);
+                reportError(error, genSeq);
             }
         });
     }
@@ -1646,7 +1659,8 @@ public final class MainActivity extends Activity {
         return new IOException(error == null ? "音声合成エンジンの応答を確認できません" : error.optString("message"));
     }
 
-    private void reportError(Exception error) {
+    private void reportError(Exception error, int seq) {
+        if (seq != generationSeq) return; // stale thread from a cancelled run
         generating = false;
         if (generationCancelled) {
             runOnUiThread(() -> {
@@ -1793,7 +1807,12 @@ public final class MainActivity extends Activity {
                 stop.setEnabled(true);
             });
         }
-        playQueue.offer(pcm);
+        try {
+            while (!playQueue.offer(pcm, 100,
+                    java.util.concurrent.TimeUnit.MILLISECONDS) && !playStopped) {
+            }
+        } catch (InterruptedException ignored) {
+        }
     }
 
     private void showTiming(double seconds, double duration, String stageLog) {
@@ -1809,40 +1828,6 @@ public final class MainActivity extends Activity {
         if (saveAudio != null) saveAudio.setEnabled(true);
     }
 
-    private void play(File wav, double seconds, double duration, String stageLog) {
-        if (closed) return;
-        String text = String.format(Locale.JAPAN, "生成時間  %.2f 秒\n音声の長さ  %.2f 秒", seconds, duration);
-        if (prefs.getBoolean("show_detail_log", false) && !stageLog.isEmpty()) {
-            text += "\n" + stageLog;
-        }
-        timing.setText(text);
-        try {
-            player = new MediaPlayer();
-            player.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
-            try (FileInputStream input = new FileInputStream(wav)) {
-                player.setDataSource(input.getFD());
-            }
-            player.setOnPreparedListener(media -> {
-                status.setText("再生中");
-                stop.setEnabled(true);
-                busy = false;
-                speak.setEnabled(true);
-                setModelChoicesEnabled(true);
-                media.start();
-            });
-            player.setOnCompletionListener(media -> finishPlayback("再生が完了しました"));
-            player.setOnErrorListener((media, what, extra) -> {
-                finishPlayback("音声を再生できませんでした");
-                return true;
-            });
-            player.prepareAsync();
-        } catch (IOException error) {
-            finishPlayback("音声を再生できませんでした");
-        }
-    }
-
     private void finishPlayback(String message) {
         releasePlayer();
         busy = false;
@@ -1852,10 +1837,6 @@ public final class MainActivity extends Activity {
     }
 
     private void releasePlayer() {
-        if (player != null) {
-            player.release();
-            player = null;
-        }
         if (track != null) {
             playStopped = true;
             try { track.pause(); track.flush(); } catch (Exception ignored) {}
